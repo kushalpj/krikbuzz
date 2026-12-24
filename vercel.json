@@ -3,7 +3,8 @@
   "services": {
     "backend": {
       "root": "backend",
-      "framework": "django"
+      "framework": "django",
+      "entrypoint": "config.asgi:application"
     },
     "frontend": {
       "root": "frontend",
