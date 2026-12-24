@@ -10,7 +10,9 @@ function webSocketTransport({ matchId, getCursor, onMessage, onStatus }) {
 
   function open() {
     const { seq } = getCursor();
-    const base = API_URL.replace(/^http/, "ws");
+    const base = API_URL
+      ? API_URL.replace(/^http/, "ws")
+      : `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}`;
     socket = new WebSocket(`${base}/ws?matchId=${matchId}&since=${seq}`);
     socket.onopen = () => {
       attempts = 0;
