@@ -1,7 +1,7 @@
 // One Axios instance for every request. It adds the login token automatically.
 import axios from "axios";
 
-export const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
+export const API_URL = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? "http://localhost:8000" : "");
 export const api = axios.create({ baseURL: `${API_URL}/api`, timeout: 15000 });
 
 export const tokens = {
