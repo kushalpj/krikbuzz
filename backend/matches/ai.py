@@ -5,10 +5,12 @@ Every function still works (in a simpler way) when Gemini is missing or down.
 import json
 import logging
 import re
+import urllib.error
 import urllib.request
 from datetime import timedelta
 
 from django.conf import settings
+from django.core.cache import cache
 from django.utils import timezone
 
 from . import scoreboard
@@ -17,6 +19,11 @@ from .realtime import bump_version, wake_clients
 
 log = logging.getLogger(__name__)
 UNAVAILABLE = "That information is not available for this match."
+
+BATCH_SIZE = 6  # balls covered by one request
+BATCH_WAIT_SECONDS = 15  # about 4 requests a minute instead of about 25
+COOLDOWN_KEY = "gemini_commentary_cooldown"
+COOLDOWN_SECONDS = 300
 
 BLOCKED_WORDS = {"idiot", "stupid", "moron", "loser", "bastard", "bitch", "fuck", "shit", "asshole"}
 
@@ -44,6 +51,9 @@ def ask_gemini(instruction, prompt, timeout=8):
         parts = data["candidates"][0]["content"]["parts"]
         return "".join(p.get("text", "") for p in parts).strip() or None
     except Exception as error:
+        if isinstance(error, urllib.error.HTTPError) and error.code == 429:
+            # Over the limit: commentary rests, leaving room for chat and questions.
+            cache.set(COOLDOWN_KEY, True, COOLDOWN_SECONDS)
         log.warning("Gemini request failed: %s", error)
         return None
 
@@ -63,35 +73,66 @@ def commentary_is_safe(text, ball):
 
 
 def generate_commentary(match_id):
-    """Write AI commentary for the oldest recent ball that has none."""
-    if not settings.GEMINI_API_KEY:
+    """Write AI commentary for several recent balls with ONE Gemini request."""
+    if not settings.GEMINI_API_KEY or cache.get(COOLDOWN_KEY):
         return
-    recent = timezone.now() - timedelta(minutes=2)
-    ball = (
-        Ball.objects.filter(match_id=match_id, ai__isnull=True, created_at__gte=recent)
-        .order_by("seq")
-        .first()
+    now = timezone.now()
+    waiting = list(
+        Ball.objects.filter(
+            match_id=match_id, ai__isnull=True, created_at__gte=now - timedelta(minutes=2)
+        ).order_by("seq")[:BATCH_SIZE]
     )
-    if ball is None:
+    if not waiting:
         return
-    row, created = AICommentary.objects.get_or_create(ball=ball)
-    if not created:
-        return  # someone else is already handling this ball
+    # Wait until there is a full batch, or the oldest ball has waited long enough.
+    if len(waiting) < BATCH_SIZE and now - waiting[0].created_at < timedelta(seconds=BATCH_WAIT_SECONDS):
+        return
 
-    facts = {
-        "bowler": ball.bowler, "batter": ball.batter, "type": ball.kind,
-        "runs_off_bat": ball.runs_bat, "extra_runs": ball.extras, "wicket": ball.is_wicket,
-    }
-    text = ask_gemini(
-        "Write ONE short, lively cricket commentary sentence using only these facts. "
-        "Never invent shot direction, fielders, dismissal type, scores or milestones.",
+    claimed = []
+    for ball in waiting:
+        row, created = AICommentary.objects.get_or_create(ball=ball)
+        if created:  # otherwise another server is already handling it
+            claimed.append((ball, row))
+    if not claimed:
+        return
+
+    facts = [
+        {
+            "id": ball.seq, "bowler": ball.bowler, "batter": ball.batter, "type": ball.kind,
+            "runs_off_bat": ball.runs_bat, "extra_runs": ball.extras, "wicket": ball.is_wicket,
+        }
+        for ball, _ in claimed
+    ]
+    reply = ask_gemini(
+        "For EACH ball, write ONE short, lively cricket commentary sentence using only its facts. "
+        "Never invent shot direction, fielders, dismissal type, scores or milestones. "
+        'Reply with only a JSON object mapping each id to its sentence, like {"7": "..."}.',
         json.dumps(facts),
+        timeout=15,
     )
-    ok = text is not None and commentary_is_safe(text, ball)
-    AICommentary.objects.filter(pk=row.pk).update(text=text if ok else "", status="done" if ok else "failed")
-    if ok:
+    sentences = parse_sentences(reply)
+
+    wrote = False
+    for ball, row in claimed:
+        text = sentences.get(str(ball.seq))
+        ok = isinstance(text, str) and bool(text.strip()) and commentary_is_safe(text, ball)
+        AICommentary.objects.filter(pk=row.pk).update(
+            text=text if ok else "", status="done" if ok else "failed", updated_at=timezone.now()
+        )
+        wrote = wrote or ok
+    if wrote:
         bump_version(match_id)
         wake_clients(match_id)
+
+
+def parse_sentences(reply):
+    """Read the JSON object in Gemini's reply. Returns {} if it is not valid."""
+    found = re.search(r"\{.*\}", reply or "", re.DOTALL)
+    try:
+        data = json.loads(found.group()) if found else {}
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 # ---------- Ask the Match ----------
